@@ -26,7 +26,7 @@ npm ci
 npm run build        # builds daemon (tsc) and shell (vite)
 npm start            # node daemon/dist/index.js
 npm run dev          # watch mode for daemon and shell
-npm test             # daemon tests (node --test)
+npm test             # daemon tests: compiles with tsc first (pretest), then node --test
 NODEOS_DEMO=1 npm start   # demo mode
 ```
 
