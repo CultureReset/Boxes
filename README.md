@@ -1,203 +1,75 @@
-# NODE
+# Boxes
 
-A Linux computer the owner talks to. Everything on screen, nothing in a terminal.
+NODE: a Linux computer you run from a screen, not a terminal. A TypeScript daemon and a React shell put home screens, apps, agents, files, a calendar and an ask bar on one machine.
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+
+The daemon is a local HTTP server on `127.0.0.1:7770`. It serves the built shell, reads the desktop session (windows, audio, Bluetooth, network, power, files, calendar, weather), launches Linux, Flathub, Android and web apps, and hands work to agents. The shell is one React app with phone, desktop and TV layouts; it only renders what the daemon returns and holds no business data. Web apps open inside NODE through per-app frame proxies that pass traffic through and strip only the headers that block framing. Writes that arrive through the door or the MCP hub wait for an owner approval, and every model call goes through one LiteLLM gateway.
+
+> **Which branch to read.** This default branch is the September 2026 Ghost-era build. Current NODE work is on these branches:
+>
+> | Branch | What it is |
+> |---|---|
+> | `fix/node-pwa-inframe-apps` | The build NODE runs today |
+> | `feat/portable-20261109` | Portable config and `install.sh`: no hard-coded paths, every port and directory from the environment |
+> | `design/clean-ui-20261109` | The clean sectioned home and ambient TV board, on top of the portable branch |
+>
+> Since November 9, 2026 the daemon and shell are also split into their own repos, [`node-daemon`](https://github.com/CultureReset/node-daemon) and [`node-shell`](https://github.com/CultureReset/node-shell). Boxes stays the working copy until that split is tested and cut over.
+
+## How it works
+
+```
+ phone / desktop / TV  ──►  shell (React)  ──►  daemon :7770  ──►  desktop session, apps, files
+                                                   │
+                                                   ├─►  web apps in frames (frame proxies)
+                                                   ├─►  agents and tasks (Paperclip)
+                                                   ├─►  models (LiteLLM gateway)
+                                                   └─►  MCP hub + approval gateway (writes wait for a YES)
+```
+
+- **One login.** Requests that arrive from another device must carry a session from [`node-door`](https://github.com/CultureReset/node-door). The machine's own screen is trusted over loopback.
+- **Work goes to Paperclip.** The ask bar and the app bridge (`/api/bridge/ask`, plus an MCP endpoint at `/api/bridge/mcp`) turn a request into a Paperclip task and bring the answer back. Other apps call the bridge with a per-machine app token.
+- **No database credential on the box.** `daemon/src/platform/` is the only code that knows the platform's URL. Phrases are matched by a router with no model in it; a model may phrase an answer, but every figure comes from the platform.
+- **Web apps are tiles.** `config/webapps.json` lists the web apps NODE shows (21 in the current build); `config/frames.json` maps them to frame-proxy ports.
+
+## Run it
+
+Node.js 20 or newer.
 
 ```bash
 npm install
-npm run dev          # daemon on :7770, shell on :5173
-npm run dev:menu     # the menu app on :3000
+npm run dev        # daemon on :7770, shell dev server on :5173
+npm run build      # build daemon and shell
+npm start          # run the built daemon (serves the shell)
+npm test           # daemon tests
 ```
 
-## What is here
+With no desktop session the daemon starts in demo mode with sample data, and the screen says so.
 
-```
-daemon/      the local HTTP server
-  platform/  the client for the platform. the only thing that knows a URL.
-  voice/     hearing, speaking, and the small model. all on this machine.
-shell/       the TV interface — renders only, holds no business data
-apps/menu/   the QR menu and its editor
-box/         the appliance — image, boot config, systemd units, device agent
-services/    an optional cloud path for inbound calls. not required.
-```
-
-## The three devices
-
-**The phone** carries the SIM, the number, and the owner's own logins. It is
-where the access lives, because it is where they signed in. It does the work.
-
-**The box** does the talking and the thinking. Hearing, voice and the small
-model all run here — not on the phone and not in a data centre. One voice for
-the television, for a phone call, and for a text read aloud, so the business
-sounds like one thing whichever door somebody came in.
-
-**Their own phone** is the remote control.
-
-## The three rules
-
-**The box holds no database credential.** `daemon/src/platform/` is the only
-thing that knows where the platform is. Everything above it asks for bookings or
-a menu; nothing builds a URL, and nothing issues SQL.
-
-**There is no model in the router.** `daemon/src/platform/router.ts` matches a
-sentence against phrases each capability declared. A sentence either matches or
-it returns UNROUTED — which is a correct and useful answer. It means: this is a
-job for the shop. Solve it once, declare the phrase, every box gets it.
-
-**The model never produces a figure.** When a sentence is escalated, a model may
-choose which capability runs and phrase what came back. Every number in an
-answer came out of the platform on that request.
-
-## The path a sentence takes
-
-```
-  spoken at the TV, typed in the ask bar, or texted to the number
-                          │
-                          ▼
-  router.ts        match a declared phrase. no model here.
-                          │
-              ┌───────────┴───────────┐
-              ▼                       ▼
-        a capability              UNROUTED
-              │                   a real answer
-              ▼
-  capabilities.ts  run it — this is the only thing that fetches a value
-              │
-              ▼
-  client.ts        one call to the platform. the platform owns the database.
-              │
-              ▼
-  answer.ts        present what came back. invent nothing.
-```
-
-## Connecting a box
+On the `feat/portable-20261109` branch, a fresh clone installs without path edits:
 
 ```bash
-curl -X POST localhost:7770/api/platform/connect \
-  -H 'Content-Type: application/json' \
-  -d '{"baseUrl":"https://api.example.com","token":"…","slug":"flora-bama-yacht-club"}'
+cp .env.example .env              # every port and directory is configurable
+./install.sh --build-only         # build and write env, start nothing
+./install.sh --port 17770 --start # a second copy on other ports
 ```
 
-Written to `~/.config/nodeos/platform.json`, mode 0600. `NODEOS_API_URL`,
-`NODEOS_API_TOKEN` and `NODEOS_SLUG` override it so a laptop can point at
-staging without touching a box.
-
-Unconnected is a normal state, not an error. The shell, files, calendar,
-windows, audio and network all work on a box that has never been claimed.
-
-## Voice
-
-Everything lands in one place. `daemon/src/voice/pipeline.ts`:
+## Layout
 
 ```
-      text ─┐
-     audio ─┤                    ┌─ router: declared phrases, no model
-       SMS ─┼──►  handle()  ────►┤
-   webhook ─┘                    └─ small model, only when unrecognised
-                                      │
-                                      ▼
-                            a capability runs for real
-                                      │
-                         ┌────────────┴────────────┐
-                         ▼                         ▼
-                  a list, on screen        one sentence, on the phone
+daemon/     local HTTP server: modules (apps, agents, calendar, files, windows...), frame proxies, platform client, voice
+shell/      the screen: React + Vite, phone / desktop / TV layouts
+apps/menu/  QR menu app and its editor
+box/        appliance files: image, boot config, systemd units, device agent, Hyprland rules
+config/     web-app tiles, frame ports, service controls
+services/   optional voice/call path
+spec/       design notes, not code
 ```
 
-There is exactly one place where a question becomes an answer, so the box
-cannot say one thing in the room and another on the line.
+## Related repos
 
-A screen can carry a list. A call cannot — `2026-09-15 18:30 — Mike Halloran (6)`
-is a row, not a sentence. `spoken()` in `platform/answer.ts` reads the same data
-and says it the way a person would:
-
-| Screen | Phone |
-|---|---|
-| `Sunday: 11:00 to 22:00` / `Monday: closed` / `Friday: 11:00 to 02:00` | *"Sunday, 11:00 to 22:00 and Friday, 11:00 to 02:00. Closed Monday."* |
-| `2 bookings today.` / `  18:30 — Mike Halloran (6)` / `  20:00 — Dana Reyes (2)` | *"2 bookings today, starting at 6:30 pm and finishing at 8 pm."* |
-
-Both are the same facts, fetched once. Neither invents one.
-
-### What it runs on
-
-| Layer | Default | Where |
-|---|---|---|
-| Hearing | whisper.cpp, `small.en` | on the box |
-| Voice | Piper, falls back to espeak-ng | on the box |
-| Model | any OpenAI-compatible endpoint — Ollama, llama.cpp | on the box, `:11434` |
-
-`GET /api/voice` reports what this machine actually has. Nothing is claimed
-that is not installed, and a box with no voice still answers in writing.
-
-### The small model's job
-
-It is not answering. It reads a sentence the router did not recognise and picks
-which capability would answer it. The capability then runs for real, and the
-model writes one line from what came back. It is choosing and phrasing, never
-knowing — which is why 3B parameters on a mini-PC is enough.
-
-### The number that matters
-
-`GET /api/voice` returns the share of sentences that came back UNROUTED. When
-it climbs, the answer is to declare more phrases, not to buy a bigger model.
-Watching it fall is the whole business.
-
-### Getting a call into it
-
-The box answers on `POST /api/voice/heard` (16kHz mono WAV in, WAV out) or
-`POST /api/voice/text` if something upstream already transcribed.
-
-**One constraint worth knowing before wiring a phone up:** Android does not let
-an ordinary app read the audio of a normal cellular call. There is no ADB route
-to it. Three things do work:
-
-| Route | How |
-|---|---|
-| **SIP / VoIP app on the phone** | The number is carried over data. The app has the audio because the call is its own. Closest to "the phone answers it". |
-| **Carrier forwarding to a SIP trunk** | The SIM keeps the number; calls forward to something that can hand the box audio. |
-| **Twilio or similar** | A webhook posts audio or a transcript to the box. `services/` holds a working version of this. |
-
-The middle one keeps the owner's number on the owner's SIM and still gives the
-box the audio. It is the one to try first.
-
-## Adding a capability
-
-One entry in `daemon/src/platform/capabilities.ts`:
-
-```ts
-{
-  key: "reviews.recent",
-  summary: "Reviews that arrived recently.",
-  phrases: ["new reviews", "any reviews", "what are people saying"],
-  readOnly: true,
-  run: async () => platform.get(`/api/reviews${qs({ slug })}`),
-}
-```
-
-Then a presenter in `answer.ts` if the default line is not good enough. That is
-the whole extension point. The shell does not change, the router does not
-change, and the phrase is now live on every box that syncs.
-
-## Where the pieces came from
-
-| Here | Taken from |
-|---|---|
-| `daemon/`, `shell/` | `Linux-` |
-| `daemon/src/platform/` | new |
-| `apps/menu/` | `menu-builder`, with its Supabase key removed |
-| `services/voice/` | `ghost-ai/backend-api` |
-| `box/agent/` | `cybercheck-node/runtime/agent` |
-| `box/image/`, `box/boot/` | `cybercheck-node` |
-
-## What is not done
-
-- `services/voice/` — the cloud call path — still writes to the database
-  directly. 24 call sites. `services/voice/README.md` lists every one and what
-  it should become. The on-box path in `daemon/src/voice/` does not have this
-  problem; it goes through `platform/`.
-- Nothing has been tested against a real handset yet. The voice pipeline has
-  been exercised end to end with text and with a stub platform.
-- `box/image/` is still the Raspberry Pi build. The target is x86, 16GB, with an
-  immutable image and rollback.
-- Nothing writes outward yet. Canonical facts, fan-out and receipts — the
-  "say it once, it lands everywhere" half — are not in this repo. The design is
-  finished and sitting in `cybercheck-orchestrator/db/*.sql` and
-  `src/kernel/channels.js`; it needs one decision before it moves.
+- [`node-daemon`](https://github.com/CultureReset/node-daemon) and [`node-shell`](https://github.com/CultureReset/node-shell): the daemon and shell split out with history
+- [`node-door`](https://github.com/CultureReset/node-door): passkey and password login in front of NODE
+- [`node-mcp-hub`](https://github.com/CultureReset/node-mcp-hub): one MCP gateway for every app
+- [`node-app-store`](https://github.com/CultureReset/node-app-store): installable NODE apps and the TV board layout
+- [`ai-stack-kit`](https://github.com/CultureReset/ai-stack-kit): pins and installs every NODE component

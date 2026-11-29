@@ -1,6 +1,6 @@
 import { handleBridge } from "./appbridge.js";
 import { streamWindow } from "./winstream.js";
-import { startFrameProxies } from "./frameproxy.js";
+import { startFrameProxies, handleSameOriginFrame } from "./frameproxy.js";
 import { requireDoor } from "./doorauth.js";
 import http from "node:http";
 import path from "node:path";
@@ -11,11 +11,14 @@ import { Router, HttpError, num, obj, str, sendJson } from "./router.js";
 import { bus } from "./events.js";
 import { status, uname } from "./modules/status.js";
 import { listApps, launchApp, removeApp, launchWebapp, openPath, refreshAppsCache, providersInfo } from "./modules/apps.js";
+import { launchDesktopFrameWindow } from "./desktop-web-window.js";
 import { catalog, addWebApp, removeWebApp } from "./modules/providers/webapps.js";
 import { androidStatus, watchAndroid } from "./modules/providers/android.js";
 import { getLayout, setLayout, type Layout } from "./modules/layout.js";
 import { readIcon } from "./modules/icons.js";
 import { listWindows, focusWindow, closeWindow, goHome, watchHyprland } from "./modules/windows.js";
+import { maximizeWindow } from "./modules/window-maximize.js";
+import { applyUiDisplay } from "./ui-display.js";
 import { listDir, listSources, recentFiles, searchFiles, newFolder, renamePath, trashPath, readText, readBinary, diskUsage } from "./modules/files.js";
 import { listEvents, upsertEvent, deleteEvent } from "./modules/calendar.js";
 import { searchPackages, listUpdates, updatesStatus, packageJob, installedPackages } from "./modules/packages.js";
@@ -31,6 +34,7 @@ import { listProviders, personasForWorld, ask } from "./modules/agents.js";
 import { listWorlds, switchWorld, saveWorld, deleteWorld, type World } from "./modules/worlds.js";
 import { weather } from "./modules/weather.js";
 import { servicesReport, healthReport } from "./modules/services.js";
+import { systemStats, topProcesses, containerStats, serviceStats } from "./modules/sysmon.js";
 import { controlList, controlOne, controlAction } from "./modules/control.js";
 import { check } from "./modules/features.js";
 import { TEMPLATES, listAutomations, saveAutomation, deleteAutomation, runAutomation, startScheduler } from "./modules/automations.js";
@@ -40,11 +44,35 @@ import type { Automation, CalendarEvent } from "./types.js";
 import { platformConfig, savePlatformConfig, isConnected } from "./platform/config.js";
 import { platform, qs } from "./platform/client.js";
 import { answer } from "./platform/answer.js";
-import { CAPABILITIES } from "./platform/capabilities.js";
+import { CAPABILITIES, BY_KEY } from "./platform/capabilities.js";
 import { models as chatModels, upload as chatUpload, uploadFile, transcribeAny, listChats, getChat, deleteChat, setChatModel, send as chatSend, renameChat, logExchange } from "./modules/chat.js";
 import { handle, handleAudio, reply, replyAloud, history, voiceStatus, type Channel } from "./voice/pipeline.js";
+import { kernelStatus, collections as kernelCollections, read as kernelRead, act as kernelAct } from "./modules/kernel.js";
+import { decide } from "./platform/decide.js";
+import { refusal } from "./platform/gate.js";
+
+applyUiDisplay();
 
 const PORT = Number(process.env.NODEOS_PORT ?? 7770);
+
+/**
+ * Which address to listen on.
+ *
+ * Default stays 127.0.0.1 — a box sitting in a restaurant back office should
+ * not answer the local network just because someone joined the wifi. That was
+ * the right call and it stays the default.
+ *
+ * But it was hardcoded, which also made the box unreachable over Tailscale,
+ * where the owner legitimately wants to open it from their phone.
+ *
+ * So: set NODEOS_HOST to the box's Tailscale address (the 100.x.x.x one,
+ * `tailscale ip -4`) and it becomes reachable on that private network and
+ * nowhere else. Devices on your tailnet can see it; the wifi, the router and
+ * the internet cannot.
+ *
+ * Setting this to 0.0.0.0 WOULD expose it to the local network. Don't, unless
+ * you mean it.
+ */
 const HOST = process.env.NODEOS_HOST ?? "127.0.0.1";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const SHELL_DIST = process.env.NODEOS_SHELL_DIST ?? path.resolve(here, "../../shell/dist");
@@ -91,7 +119,43 @@ api.post("/api/platform/connect", async ({ body }) => {
 
 /** Ask the box something, deterministically. The voice and SMS paths call this
  *  same function, so a spoken question and a typed one cannot diverge. */
-api.post("/api/ask", ({ body }) => answer(str(obj(body).text, "text", { max: 500 })));
+// The ask bar. When a kernel is attached the sentence becomes a task it
+// decided on; with no kernel the box still answers from the platform it knows.
+api.post("/api/ask", async ({ body }) => {
+  const text = str(obj(body).text, "text", { max: 500 });
+  const resource = str(obj(body).resource, "resource", { optional: true, max: 128 }) || "default";
+  return decide(text, resource);
+});
+
+/**
+ * Run one capability by name.
+ *
+ * `/api/ask` is for a sentence someone said — it goes through the router and
+ * the router decides. This is for a screen that already knows which thing it
+ * wants: a tile tapped in the app store, a button on the calendar. No routing,
+ * no guessing, no model.
+ *
+ * The key must exist in the registry. An unknown key is a 404, not an attempt
+ * to be helpful — the static allowlist is the whole point.
+ */
+api.post("/api/capability", async ({ body }) => {
+  const b = obj(body);
+  const key = str(b.key, "key", { max: 100 });
+
+  const cap = BY_KEY.get(key);
+  if (!cap) throw new HttpError(404, `No capability called "${key}"`);
+  const refused = refusal(cap, "button");
+  if (refused) throw new HttpError(403, refused);
+
+  // Slots arrive as strings; that's what run() expects.
+  const raw = obj(b.args ?? {});
+  const args: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (v !== null && v !== undefined) args[k] = String(v).slice(0, 2000);
+  }
+
+  return cap.run(args);
+});
 
 api.get("/api/business/menu", async () => {
   const { slug } = await platformConfig();
@@ -140,6 +204,17 @@ api.get("/api/business/availability", async ({ query }) => {
 // line. Hearing and speaking both happen here, on this machine.
 
 api.get("/api/voice", () => voiceStatus());
+
+// ---- Kernel ---------------------------------------------------------------
+// The kernel decides; this screen renders. Every path below comes from the
+// kernel's own handshake, so nothing here has to be edited when it changes.
+api.get("/api/kernel", () => kernelStatus());
+api.get("/api/kernel/collections", async () => ({ collections: await kernelCollections() }));
+api.get("/api/kernel/read/:collection", (c) => kernelRead(c.params.collection));
+api.post("/api/kernel/act/:action", (c) => {
+  const b = obj(c.body);
+  return kernelAct(c.params.action, b.body, b.id === undefined ? undefined : str(b.id, "id"));
+});
 api.get("/api/voice/history", ({ query }) => history(Number(query.get("limit") ?? 50)));
 
 /** A transcript from anywhere — SIP, a carrier webhook, a VM. Text in, text out. */
@@ -188,7 +263,15 @@ api.post("/api/apps/refresh", async () => {
   await refreshAppsCache();
   return listApps();
 });
-api.post("/api/apps/launch", ({ body }) => launchApp(str(obj(body).id, "id", { max: 256 })));
+api.post("/api/apps/launch", ({ body }) => {
+  const b = obj(body);
+  const id = str(b.id, "id", { max: 256 });
+  if (b.desktopWindow) {
+    const slug = id.startsWith("web:") ? id.slice(4) : id;
+    return launchDesktopFrameWindow(slug);
+  }
+  return launchApp(id);
+});
 api.post("/api/apps/remove", ({ body }) => removeApp(str(obj(body).id, "id", { max: 256 })));
 api.get("/api/webapps/catalog", () => catalog());
 api.post("/api/webapps/add", ({ body }) => {
@@ -217,12 +300,17 @@ api.get("/api/icon/:name", async ({ params, res }) => {
 // ---- Windows (Hyprland) ------------------------------------------------
 api.get("/api/services", () => servicesReport());
 api.get("/api/health", () => healthReport());
+api.get("/api/system/stats", () => systemStats());
+api.get("/api/system/processes", ({ query }) => topProcesses(Number(query.get("limit") ?? 25)));
+api.get("/api/system/containers", () => containerStats());
+api.get("/api/system/services", () => serviceStats());
 api.get("/api/control", () => controlList());
 api.get("/api/control/:id", ({ params }) => controlOne(params.id));
 api.post("/api/control/:id/:action", ({ params }) => controlAction(params.id, params.action));
 api.get("/api/windows", () => listWindows());
 api.post("/api/windows/focus", async ({ body }) => ({ ok: await focusWindow(str(obj(body).address, "address")) }));
 api.post("/api/windows/close", async ({ body }) => ({ ok: await closeWindow(str(obj(body).address, "address")) }));
+api.post("/api/windows/maximize", async ({ body }) => ({ ok: await maximizeWindow(str(obj(body).address, "address")) }));
 api.post("/api/home", async () => ({ ok: await goHome() }));
 
 // ---- Files --------------------------------------------------------------
@@ -466,6 +554,7 @@ const server = http.createServer(async (req, res) => {
   // have run for requests that arrived WITH an Origin header — which the shell
   // does not send. Every API call from the shell would have fallen through to
   // serveStatic and come back as HTML.
+  if (req.url?.startsWith("/frame/")) { if (await handleSameOriginFrame(req, res)) return; }
   if (req.url?.startsWith("/api/windows/stream")) return streamWindow(req, res);
   if (req.url?.startsWith("/api/")) {
     if (!(await api.handle(req, res))) sendJson(res, 404, { error: "Not found" });
