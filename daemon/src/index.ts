@@ -43,13 +43,35 @@ import type { Automation, CalendarEvent } from "./types.js";
 import { platformConfig, savePlatformConfig, isConnected } from "./platform/config.js";
 import { platform, qs } from "./platform/client.js";
 import { answer } from "./platform/answer.js";
-import { CAPABILITIES } from "./platform/capabilities.js";
+import { CAPABILITIES, BY_KEY } from "./platform/capabilities.js";
 import { models as chatModels, upload as chatUpload, uploadFile, transcribeAny, listChats, getChat, deleteChat, setChatModel, send as chatSend, renameChat, logExchange } from "./modules/chat.js";
 import { handle, handleAudio, reply, replyAloud, history, voiceStatus, type Channel } from "./voice/pipeline.js";
+import { kernelStatus, collections as kernelCollections, read as kernelRead, act as kernelAct } from "./modules/kernel.js";
+import { decide } from "./platform/decide.js";
+import { refusal } from "./platform/gate.js";
 
 applyUiDisplay();
 
 const PORT = Number(process.env.NODEOS_PORT ?? 7770);
+
+/**
+ * Which address to listen on.
+ *
+ * Default stays 127.0.0.1 — a box sitting in a restaurant back office should
+ * not answer the local network just because someone joined the wifi. That was
+ * the right call and it stays the default.
+ *
+ * But it was hardcoded, which also made the box unreachable over Tailscale,
+ * where the owner legitimately wants to open it from their phone.
+ *
+ * So: set NODEOS_HOST to the box's Tailscale address (the 100.x.x.x one,
+ * `tailscale ip -4`) and it becomes reachable on that private network and
+ * nowhere else. Devices on your tailnet can see it; the wifi, the router and
+ * the internet cannot.
+ *
+ * Setting this to 0.0.0.0 WOULD expose it to the local network. Don't, unless
+ * you mean it.
+ */
 const HOST = process.env.NODEOS_HOST ?? "127.0.0.1";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const SHELL_DIST = process.env.NODEOS_SHELL_DIST ?? path.resolve(here, "../../shell/dist");
@@ -96,7 +118,43 @@ api.post("/api/platform/connect", async ({ body }) => {
 
 /** Ask the box something, deterministically. The voice and SMS paths call this
  *  same function, so a spoken question and a typed one cannot diverge. */
-api.post("/api/ask", ({ body }) => answer(str(obj(body).text, "text", { max: 500 })));
+// The ask bar. When a kernel is attached the sentence becomes a task it
+// decided on; with no kernel the box still answers from the platform it knows.
+api.post("/api/ask", async ({ body }) => {
+  const text = str(obj(body).text, "text", { max: 500 });
+  const resource = str(obj(body).resource, "resource", { optional: true, max: 128 }) || "default";
+  return decide(text, resource);
+});
+
+/**
+ * Run one capability by name.
+ *
+ * `/api/ask` is for a sentence someone said — it goes through the router and
+ * the router decides. This is for a screen that already knows which thing it
+ * wants: a tile tapped in the app store, a button on the calendar. No routing,
+ * no guessing, no model.
+ *
+ * The key must exist in the registry. An unknown key is a 404, not an attempt
+ * to be helpful — the static allowlist is the whole point.
+ */
+api.post("/api/capability", async ({ body }) => {
+  const b = obj(body);
+  const key = str(b.key, "key", { max: 100 });
+
+  const cap = BY_KEY.get(key);
+  if (!cap) throw new HttpError(404, `No capability called "${key}"`);
+  const refused = refusal(cap, "button");
+  if (refused) throw new HttpError(403, refused);
+
+  // Slots arrive as strings; that's what run() expects.
+  const raw = obj(b.args ?? {});
+  const args: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (v !== null && v !== undefined) args[k] = String(v).slice(0, 2000);
+  }
+
+  return cap.run(args);
+});
 
 api.get("/api/business/menu", async () => {
   const { slug } = await platformConfig();
@@ -145,6 +203,17 @@ api.get("/api/business/availability", async ({ query }) => {
 // line. Hearing and speaking both happen here, on this machine.
 
 api.get("/api/voice", () => voiceStatus());
+
+// ---- Kernel ---------------------------------------------------------------
+// The kernel decides; this screen renders. Every path below comes from the
+// kernel's own handshake, so nothing here has to be edited when it changes.
+api.get("/api/kernel", () => kernelStatus());
+api.get("/api/kernel/collections", async () => ({ collections: await kernelCollections() }));
+api.get("/api/kernel/read/:collection", (c) => kernelRead(c.params.collection));
+api.post("/api/kernel/act/:action", (c) => {
+  const b = obj(c.body);
+  return kernelAct(c.params.action, b.body, b.id === undefined ? undefined : str(b.id, "id"));
+});
 api.get("/api/voice/history", ({ query }) => history(Number(query.get("limit") ?? 50)));
 
 /** A transcript from anywhere — SIP, a carrier webhook, a VM. Text in, text out. */
