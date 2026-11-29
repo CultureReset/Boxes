@@ -1,75 +1,44 @@
-# Boxes
+# Boxes (NODE / Ghost TV)
 
-NODE: a Linux computer you run from a screen, not a terminal. A TypeScript daemon and a React shell put home screens, apps, agents, files, a calendar and an ask bar on one machine.
+Boxes is the screen side of the Ghost box: a full-screen TV and desktop shell with a local daemon. The owner gets home screens, apps, files, calendar, settings, notifications, automations, and an ask bar and voice input to talk to the box, all without opening a terminal. It does not drive the phone or the SIM itself. Any sentence or action that would change something, and anything that touches `phone.*` or `notify.*`, is sent to NEXT GENT core (the `nextgent-platform` block), where the owner's rules and text approvals apply. When core is not running, the screen only answers read-only questions such as menu, hours and bookings. In the Ghost box assembly (`nextgent-ghost-image`) it runs as the `ghost-tv` unit on the customer's own Linux machine.
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+## What is in the code
 
-The daemon is a local HTTP server on `127.0.0.1:7770`. It serves the built shell, reads the desktop session (windows, audio, Bluetooth, network, power, files, calendar, weather), launches Linux, Flathub, Android and web apps, and hands work to agents. The shell is one React app with phone, desktop and TV layouts; it only renders what the daemon returns and holds no business data. Web apps open inside NODE through per-app frame proxies that pass traffic through and strip only the headers that block framing. Writes that arrive through the door or the MCP hub wait for an owner approval, and every model call goes through one LiteLLM gateway.
+| Path | What it does |
+|---|---|
+| `daemon/` | TypeScript Node HTTP server (`daemon/src/index.ts`, default `127.0.0.1:7770`). Serves the built shell and a JSON API covering apps, packages (Flathub, apt and other package managers), windows (Hyprland, X11), files, calendar, audio, display, Wi-Fi, Bluetooth, power, themes, "worlds" (layouts), automations, notifications (D-Bus), weather, agents, and voice |
+| `daemon/src/platform/decide.ts`, `gate.ts` | The single decision path for every sentence. It asks core first, then falls back to local read-only answers. The gate refuses phone/SIM actions, and any non-read-only action that arrives as a sentence |
+| `daemon/src/modules/kernel.ts` | Client for NEXT GENT core (`NEXTGENT_CORE_URL` / `NODE_KERNEL_URL`) |
+| `daemon/src/voice/` | Speech-to-text (whisper model file), an OpenAI-compatible local LLM client, and text-to-speech (piper, a custom command, or a remote URL) |
+| `shell/` | React + Vite front end (TV-style screens: Home variants, Apps, Agents, Automations, Calendar, Files, Settings) |
+| `apps/menu/` | A separate Next.js restaurant QR-menu editor (`npm run dev:menu`) |
+| `box/` | A separate "cybercheck" Raspberry Pi image build (pi-gen stage, systemd units, docker-compose with a node and a tunnel, an Android udev rule, and a JS agent that reads an owner-edited conf file with a pairing code) |
+| `services/voice/` | Older JavaScript voice/SMS services using Supabase, Redis and OpenAI. They are not an npm workspace and nothing in the daemon calls them |
+| `spec/` | Design notes (topology, "cage", agent card, trace bus, learning, app agents) |
+| `module.manifest.json` | Block manifest. Health check at `http://127.0.0.1:7770/api/status` |
 
-> **Which branch to read.** This default branch is the September 2026 Ghost-era build. Current NODE work is on these branches:
->
-> | Branch | What it is |
-> |---|---|
-> | `fix/node-pwa-inframe-apps` | The build NODE runs today |
-> | `feat/portable-20261109` | Portable config and `install.sh`: no hard-coded paths, every port and directory from the environment |
-> | `design/clean-ui-20261109` | The clean sectioned home and ambient TV board, on top of the portable branch |
->
-> Since November 9, 2026 the daemon and shell are also split into their own repos, [`node-daemon`](https://github.com/CultureReset/node-daemon) and [`node-shell`](https://github.com/CultureReset/node-shell). Boxes stays the working copy until that split is tested and cut over.
+## Run
 
-## How it works
-
-```
- phone / desktop / TV  ──►  shell (React)  ──►  daemon :7770  ──►  desktop session, apps, files
-                                                   │
-                                                   ├─►  web apps in frames (frame proxies)
-                                                   ├─►  agents and tasks (Paperclip)
-                                                   ├─►  models (LiteLLM gateway)
-                                                   └─►  MCP hub + approval gateway (writes wait for a YES)
-```
-
-- **One login.** Requests that arrive from another device must carry a session from [`node-door`](https://github.com/CultureReset/node-door). The machine's own screen is trusted over loopback.
-- **Work goes to Paperclip.** The ask bar and the app bridge (`/api/bridge/ask`, plus an MCP endpoint at `/api/bridge/mcp`) turn a request into a Paperclip task and bring the answer back. Other apps call the bridge with a per-machine app token.
-- **No database credential on the box.** `daemon/src/platform/` is the only code that knows the platform's URL. Phrases are matched by a router with no model in it; a model may phrase an answer, but every figure comes from the platform.
-- **Web apps are tiles.** `config/webapps.json` lists the web apps NODE shows (21 in the current build); `config/frames.json` maps them to frame-proxy ports.
-
-## Run it
-
-Node.js 20 or newer.
+Requires Node 20+. The npm workspaces are `daemon`, `shell` and `apps/menu`.
 
 ```bash
-npm install
-npm run dev        # daemon on :7770, shell dev server on :5173
-npm run build      # build daemon and shell
-npm start          # run the built daemon (serves the shell)
-npm test           # daemon tests
+npm ci
+npm run build        # builds daemon (tsc) and shell (vite)
+npm start            # node daemon/dist/index.js
+npm run dev          # watch mode for daemon and shell
+npm test             # daemon tests: compiles with tsc first (pretest), then node --test
+NODEOS_DEMO=1 npm start   # demo mode
 ```
 
-With no desktop session the daemon starts in demo mode with sample data, and the screen says so.
+## Configuration (environment)
 
-On the `feat/portable-20261109` branch, a fresh clone installs without path edits:
+- Server: `NODEOS_PORT` (7770), `NODEOS_HOST` (`127.0.0.1`; set it to the Tailscale address to reach the box from your tailnet. `0.0.0.0` exposes it to the LAN), `NODEOS_SHELL_DIST`, `NODEOS_DATA_DIR`, `NODEOS_DEMO`.
+- Kernel: `NEXTGENT_CORE_URL` (default `http://127.0.0.1:8764`), `NEXTGENT_CORE_TOKEN` (or `NODE_KERNEL_URL` / `NODE_KERNEL_TOKEN`), `NEXTGENT_ANDROID_SERIAL` (pins every adb call to the box's one phone).
+- Business answers: `NODEOS_API_URL`, `NODEOS_API_TOKEN`, `NODEOS_SLUG`, which can also be saved to disk from the UI.
+- Voice: `NODEOS_LLM_URL` (default `http://127.0.0.1:8080/v1`), `NODEOS_LLM_MODEL`, `NODEOS_STT_MODEL`, `NODEOS_TTS_VOICE`, `NODEOS_TTS_CMD`, `NODEOS_TTS_CMD_RATE`, `NODEOS_TTS_URL`, `NODEOS_TTS_MODEL`, `NODEOS_TTS_REMOTE_VOICE`.
+- Other: `NODEOS_OWNER_NUMBER`, `OMARCHY_PATH`.
 
-```bash
-cp .env.example .env              # every port and directory is configurable
-./install.sh --build-only         # build and write env, start nothing
-./install.sh --port 17770 --start # a second copy on other ports
-```
+## Notes
 
-## Layout
-
-```
-daemon/     local HTTP server: modules (apps, agents, calendar, files, windows...), frame proxies, platform client, voice
-shell/      the screen: React + Vite, phone / desktop / TV layouts
-apps/menu/  QR menu app and its editor
-box/        appliance files: image, boot config, systemd units, device agent, Hyprland rules
-config/     web-app tiles, frame ports, service controls
-services/   optional voice/call path
-spec/       design notes, not code
-```
-
-## Related repos
-
-- [`node-daemon`](https://github.com/CultureReset/node-daemon) and [`node-shell`](https://github.com/CultureReset/node-shell): the daemon and shell split out with history
-- [`node-door`](https://github.com/CultureReset/node-door): passkey and password login in front of NODE
-- [`node-mcp-hub`](https://github.com/CultureReset/node-mcp-hub): one MCP gateway for every app
-- [`node-app-store`](https://github.com/CultureReset/node-app-store): installable NODE apps and the TV board layout
-- [`ai-stack-kit`](https://github.com/CultureReset/ai-stack-kit): pins and installs every NODE component
+- The default branch is `claude/linux-build-cleanup-dfpu0e`, not `main`. The newest commits are on `claude/agent-ecosystem-architecture-nzexu1`.
+- `box/` (Raspberry Pi "cybercheck") and `services/voice/` (Supabase/OpenAI) do not fit the rest of the repo or the Ghost box story. Treat them as legacy or separate until someone decides what to do with them.
